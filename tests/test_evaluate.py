@@ -38,7 +38,7 @@ def test_validation_can_use_checkpoint_threshold_without_reselecting(monkeypatch
     monkeypatch.setattr(evaluate_module, "load_checkpoint", lambda path: checkpoint)
     monkeypatch.setattr(evaluate_module, "rebuild_model", lambda checkpoint: _FakeModel())
     monkeypatch.setattr(evaluate_module, "split_id", lambda split: "split")
-    monkeypatch.setattr(evaluate_module, "validate_checkpoint_scaler", lambda checkpoint, stats: None)
+    monkeypatch.setattr(evaluate_module, "validate_checkpoint_scaler", lambda checkpoint, stats, representation="1d": None)
     monkeypatch.setattr(
         evaluate_module,
         "build_splits_dataloaders",

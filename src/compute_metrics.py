@@ -29,7 +29,7 @@ def count_parameters(model: nn.Module) -> dict:
         n = sum(p.numel() for p in module.parameters(recurse=False))
         if n == 0:
             continue
-        if isinstance(module, nn.Conv1d):
+        if isinstance(module, (nn.Conv1d, nn.Conv2d)):
             by_block["conv"] += n
         elif isinstance(module, nn.Linear):
             by_block["fc"] += n
