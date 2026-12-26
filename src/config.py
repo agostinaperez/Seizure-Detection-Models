@@ -12,7 +12,7 @@ load_dotenv()
 
 # Rutas del proyecto
 
-# Directorio raíz: CNN-1D-Seizure-Detection/
+# Directorio raíz del repositorio del proyecto.
 BASE_DIR = Path(__file__).resolve().parent.parent # .resolve() normaliza la ruta, .parent sube un nivel por vez.
 # Carpeta de datos procesados (split.json, ventanas, stats).
 PROCESSED_DIR = BASE_DIR / "data" / "processed"
@@ -22,10 +22,9 @@ MODELS_DIR = BASE_DIR / "models"
 SPLIT_FILE = PROCESSED_DIR / "split.json"
 
 # Dataset CHB-MIT: se setea por argumento en cada script (--data-dir) o con la
-# variable de entorno CHBMIT_DIR (en `.env`). Solo hace falta para entrenar,
-# computar stats o evaluar; la inferencia sobre un EDF suelto usa las stats
-# embebidas en el checkpoint. Por eso permitimos importar config sin CHBMIT_DIR
-# (lo necesita la demo web), dejando DATASET_DIR en None en ese caso.
+# variable de entorno CHBMIT_DIR (en `.env`). Se permite importar config sin
+# CHBMIT_DIR para poder usar utilidades que no cargan datos, dejando DATASET_DIR
+# en None en ese caso.
 _chbmit_dir = os.environ.get("CHBMIT_DIR")
 DATASET_DIR = Path(_chbmit_dir) if _chbmit_dir else None
 
@@ -66,9 +65,37 @@ SCALER = "robust"
 # Rango de cuantiles del RobustScaler (defaults de scikit-learn)
 ROBUST_QUANTILE_RANGE = (25.0, 75.0)
 
-# Submuestreo para estimar mediana/IQR sobre TODAS las ventanas de train sin guardarlas
+# Muestreo de ventanas para estimar mediana/IQR en train sin guardar el dataset completo.
+# En 1D se muestrean también posiciones temporales; en 2D se usan todos los píxeles F×T
+# de cada ventana seleccionada.
 STATS_WINDOW_STRIDE = 16
 STATS_SAMPLE_STRIDE = 16
+
+#la stft es la aplicación de una fft a segmentos cortos de una señal. O sea tomo un tramo, cada uno de 256 muestras. Cada tramo comparte 128 muestras c el anterior
+#multiplico cada tramo x la ventana de hann, hago la fft a ese tramo ya pasado x hann, y me da como resultado coeficientes complejos X[m,k]
+#deslizo a la próxima trama y repito. Al final tengo una matriz X[m,k] (m=eje temporal, 9 tramas; k eje frecuencial, 129 bins), mi espectrograma
+
+#esta ventana es la ventana pura y exclusivamente de la stft, != a la ventana de análisis o sea las muestras de 5.12 s
+#para armar el espectograma de cada ventana, deslizo un subsegmento de 1 seg (dado por nperseg). Estos valores me dan 9 tramas (pq avanzo mi ventana de 1 seg con un paso de 0.5 por el solapamiento),
+#y 129 bins (posteriormente recortados a 50), pq la FFT de 256 puntos de una señal real produce 256 coeficientes, pero son simétricos, así q me quedo solo con los primeros 256/2 +1 cosa de no guardar info redundante
+#cada bin k corresponde a una frecuencia k.fs/N = k.1hz
+STFT_NPERSEG = 256 #número de muestras x segmento (largo de la ventana), en este caso un segundo de análisis
+STFT_HOP = 128 #50% de solapamiento 
+
+
+#la ventana de hann multiplica cada tramo de 1 s por una campana que vale 0 en los bordes y 1 en el centro, antes de la fft, para evitar la fuga espectral de frecuencias
+STFT_WINDOW = "hann"
+#esto me deja 50 bins, separados x 1 Hz (post recorte digamos, inicialmente tengo 129 bins)
+STFT_FMIN = LOW_FREQ # selecciona el primer bin disponible de 1 Hz al calcular una STFT con nfft=256 y fs=256 Hz
+STFT_FMAX = HIGH_FREQ  # 50.0 Hz (coincide con el pasabanda del preprocesado 1D)
+STFT_SCALING = "spectrum" #define las unidades del coeficiente Z (|Z|^2), en este caso tiene las mismas unidades q la señal al cuadrado (voltios^2), sin normalizar por Hz,
+#esta es la unidad q necesito porqe mne me devuelve el EEG en voltios
+STFT_DETREND = False
+STFT_RETURN_ONESIDED = True #para q me devuelva las frecuencias no espejadas! 
+STFT_BOUNDARY = None #No relleno ni recorto tramo en los bordes.
+STFT_PADDED = False #No hago zero padding de la señal
+STFT_POWER_REFERENCE_V2 = 1e-12  # (1 µV)² microvolt; referencia física fija para una potencia en V². Uso el valor de un microvolt como un reescalado,
+#porque todas las señales de EEG están en el orden de los microvoltios, entonces si no reescalo la compresión logarítmica no comprimiría nada
 
 
 # Canales compatibles con el dataset TUEV por si se implementa transfer learning
@@ -161,6 +188,16 @@ CONV_CHANNELS = [64, 128, 256, 256, 256, 256]
 CONV_KERNELS = [7, 5, 5, 3, 3, 3]
 # Neurons de las capas densas finales.
 FC_UNITS = 256
+
+# Comparte con la CNN-1D la profundidad, los canales por bloque y la cabecera, sus kernels y pooling se definen específicamente para espectrogramas
+CONV2D_KERNELS = [3, 3, 3, 3, 3, 3]
+
+# Estrategia de pooling de la CNN-2D
+# MaxPool2d((2,1)) en los bloques 1..5 y sin pooling en el bloque 6. Reduce la
+# frecuencia 50->25->12->6->3->1 y conserva el eje temporal (9 frames). Se evita reducir
+# más las 9 tramas del espectrograma: cada trama es una ventana de 1 s (nperseg=256) y hay
+# una cada 0,5 s (hop=128), así que el eje temporal ya es grueso y no conviene tirar más resolución.
+CONV2D_POOL_SPECS = [(2, 1), (2, 1), (2, 1), (2, 1), (2, 1), None]
 
 # Pool de desarrollo = pacientes de train + val del split fijo Cada fold entrena sobre K-1 particiones de
 # pacientes y evalúa sobre la restante, agrupando por paciente para no fugar información entre ventanas del mismo sujeto

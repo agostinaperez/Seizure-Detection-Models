@@ -41,7 +41,14 @@ from src.config import (
     WIN_SAMPLES,
 )
 
-from src.preprocessing import _solve_selection, label_windows, load_scaler_stats, normalize_channel_name, process_edf
+from src.preprocessing import (
+    _solve_selection,
+    label_windows,
+    load_scaler_stats,
+    normalize_channel_name,
+    process_edf,
+    process_edf_2d,
+)
 
 # Armado de listas de archivos
 def files_for_patients(data_dir: Path | str, patients: list[str]) -> list[Path]:
@@ -71,13 +78,17 @@ class WindowDataset(Dataset):
     solo el último archivo procesado para servir sus ventanas de a una.
     """
 
-    def __init__(self, files, annotations, *, scaler_stats=None):
+    def __init__(self, files, annotations, *, scaler_stats=None, mode: str = "1d"):
         self.files = [Path(f) for f in files]
 
         # olo guardo LA REFERENCIA (el "puntero") para poder consultarlo después cuando etiquete ventanas.
         self.annotations = annotations
         # También solo guardo la referencia.
         self.scaler_stats = scaler_stats
+        # "1d" = señal cruda (W, C, N); "2d" = log-potencia STFT (W, C, F, T).
+        if mode not in ("1d", "2d"):
+            raise ValueError(f"mode debe ser '1d' o '2d', no {mode!r}")
+        self.mode = mode
 
         # CACHÉ de 1 archivo: .
         #   _current_path -> ruta del ÚLTIMO archivo que procesé (None = ninguno)
@@ -153,7 +164,8 @@ class WindowDataset(Dataset):
         if path == self._current_path:
             return self._current
 
-        res = process_edf(path, self.annotations.get(path.name, []), scaler_stats=self.scaler_stats)
+        res = process_edf_2d(path, self.annotations.get(path.name, []), scaler_stats=self.scaler_stats) \
+            if self.mode == "2d" else process_edf(path, self.annotations.get(path.name, []), scaler_stats=self.scaler_stats)
         if not res["ok"]:
             raise RuntimeError(f"[data.py] {path.name} falló dentro del Dataset: {res['reason']}")
 
@@ -404,7 +416,7 @@ def make_dataloader(dataset: WindowDataset, *, balanced: bool, batch_size: int =
                       num_workers=num_workers)
 
 #solo la llamo desde train
-def build_splits_dataloaders(data_dir: Path | str, split: dict, scaler_stats=None, *,  batch_size: int = BATCH_SIZE, num_workers: int = NUM_WORKERS, neg_pos_ratio: int | float = NEG_POS_RATIO, seed: int = SEED, noise_std: float = NOISE_STD, limit_files: int | None = None) -> dict:
+def build_splits_dataloaders(data_dir: Path | str, split: dict, scaler_stats=None, *,  batch_size: int = BATCH_SIZE, num_workers: int = NUM_WORKERS, neg_pos_ratio: int | float = NEG_POS_RATIO, seed: int = SEED, noise_std: float = NOISE_STD, limit_files: int | None = None, mode: str = "1d") -> dict:
     """
     Datasets y DataLoaders de train/val/test desde `split.json`.
     Devuelve:
@@ -414,6 +426,8 @@ def build_splits_dataloaders(data_dir: Path | str, split: dict, scaler_stats=Non
 
     - train  -> BalancedEpochDataset (balanceado + shuffle global)
     - val/test -> distribución natural (completa, sin tocar)
+
+    `mode="2d"` entrega espectrogramas STFT en vez de la señal cruda
     """
     annotations = load_annotations(data_dir)
     by_name = annotations_by_name(annotations)
@@ -422,7 +436,7 @@ def build_splits_dataloaders(data_dir: Path | str, split: dict, scaler_stats=Non
         files = files_for_patients(data_dir, split.get(name, []))
         if limit_files is not None:
             files = files[:limit_files]
-        dataset = WindowDataset(files, by_name, scaler_stats=scaler_stats)
+        dataset = WindowDataset(files, by_name, scaler_stats=scaler_stats, mode=mode)
         dataloader = make_dataloader(dataset, balanced=(name == "train"),
                                      batch_size=batch_size, num_workers=num_workers,
                                      neg_pos_ratio=neg_pos_ratio, seed=seed,

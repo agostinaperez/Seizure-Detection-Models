@@ -39,7 +39,7 @@ from src.metrics import (
     select_event_operating_point,
     select_lowest_false_alarm_point,
 )
-from src.model import SeizureCNN
+from src.model import SeizureCNN, SeizureCNN2D
 from src.train import evaluate, get_device
 from src.protocol import (
     THRESHOLD_GRID,
@@ -70,9 +70,13 @@ def load_checkpoint(path: Path) -> dict:
     return checkpoint
 
 
-def rebuild_model(checkpoint: dict) -> SeizureCNN:
+def rebuild_model(checkpoint: dict):
     config = checkpoint["model_config"]
-    model = SeizureCNN(in_channels=config["in_channels"], conv_channels=config["conv_channels"], conv_kernels=config["conv_kernels"], fc_units=config["fc_units"], dropout=config["dropout"],)
+    arch = config.get("arch", "1d")
+    if arch == "2d":
+        model = SeizureCNN2D(in_channels=config["in_channels"], conv_channels=config["conv_channels"], conv_kernels=config.get("conv_kernels"), fc_units=config["fc_units"], dropout=config["dropout"])
+    else:
+        model = SeizureCNN(in_channels=config["in_channels"], conv_channels=config["conv_channels"], conv_kernels=config["conv_kernels"], fc_units=config["fc_units"], dropout=config["dropout"],)
     # Carga los valores de TODOS los pesos guardados en el checkpoint.
     model.load_state_dict(checkpoint["model_state_dict"])
     return model
@@ -151,7 +155,8 @@ def evaluate_checkpoint_on_split(checkpoint_path: Path | str, *, data_dir: Path 
     scaler_stats = checkpoint.get("scaler_stats")
     if scaler_stats is None:
         raise RuntimeError("El checkpoint no contiene estadísticas del scaler.")
-    validate_checkpoint_scaler(checkpoint, scaler_stats)
+    arch = checkpoint.get("model_config", {}).get("arch", "1d")
+    validate_checkpoint_scaler(checkpoint, scaler_stats, representation="2d" if arch == "2d" else "1d")
     if scaler_stats["split_id"] != current_split_id:
         raise RuntimeError("El scaler embebido en el checkpoint no corresponde al split solicitado.")
 
@@ -159,7 +164,8 @@ def evaluate_checkpoint_on_split(checkpoint_path: Path | str, *, data_dir: Path 
     # Construye datasets con el scaler embebido en el checkpoint.
     loaders = build_splits_dataloaders(data_dir, split, scaler_stats,
                                        batch_size=batch_size, num_workers=num_workers,
-                                       limit_files=limit_files)
+                                       limit_files=limit_files,
+                                       mode="2d" if arch == "2d" else "1d")
     dataset = loaders[split_name]["dataset"]
     loader = loaders[split_name]["dataloader"]
 

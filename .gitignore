@@ -7,7 +7,7 @@ build/
 dist/
 *.egg-info/
 *.egg
-cv_run/
+cv_run_1d/
 # Virtual Environment
 .venv/
 venv/

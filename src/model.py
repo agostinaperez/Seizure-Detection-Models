@@ -10,7 +10,15 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 from torchinfo import summary
-from src.config import CONV_CHANNELS, CONV_KERNELS, DROPOUT, FC_UNITS, N_CHANNELS
+from src.config import (
+    CONV2D_KERNELS,
+    CONV2D_POOL_SPECS,
+    CONV_CHANNELS,
+    CONV_KERNELS,
+    DROPOUT,
+    FC_UNITS,
+    N_CHANNELS,
+)
 
 class SeizureCNN(nn.Module):
     """
@@ -57,7 +65,7 @@ class SeizureCNN(nn.Module):
         # pytorch elige el tamaño del kernel solo, x eso el "adaptative"
         self.gap = nn.AdaptiveAvgPool1d(1)
 
-        # Dropout después del pooling: apaga neuronas al azar en train (40%) para evitar el overfitting; en eval/inferencia no apaga nada.
+        # Dropout después del pooling: apaga neuronas al azar en train (40%) para evitar el overfitting; en evaluación no apaga nada.
         self.drop1 = nn.Dropout(dropout)
 
         #hago un último bloque, este "fc"-> fully connected -> capas densas.
@@ -119,8 +127,80 @@ class SeizureCNN(nn.Module):
 
     def predict_proba(self, x: torch.Tensor) -> torch.Tensor:
         """
-        Igual q forward pero aplicando sigmoide: devuelve la probabilidad de crisis en (0, 1). Se usa en evaluación e inferencia para comparar con el treshold.
+        Igual que forward pero aplicando sigmoide: devuelve la probabilidad de crisis en (0, 1), para evaluación y comparación con el umbral.
         """
+        return torch.sigmoid(self.forward(x))
+
+
+class SeizureCNN2D(nn.Module):
+    """
+    CNN-2D para clasificación binaria de ventanas de EEG representadas como espectrograma STFT.
+    
+    Comparte con SeizureCNN la profundidad, los canales por bloque, la cabecera FC y el dropout.
+
+    El kernel es 3x3 en todos los bloques. MaxPool2d((2,1)) en los bloques 1..5 y sin pooling en el bloque 6 (reduce la frecuencia 50->25->12->6->3->1 y
+    conserva el eje temporal de 9 tramas). La entrada es una log-potencia STFT con 50 bins (1–50 Hz) y 9 tramas (ventana de 1 s cada una, separadas cada 0,5 s).
+    """
+
+    def __init__(self, in_channels: int = N_CHANNELS, conv_channels: list[int] = CONV_CHANNELS, conv_kernels: list[int] | None = None, fc_units: int = FC_UNITS, dropout: float = DROPOUT):
+        super().__init__()
+
+        if conv_kernels is None:
+            conv_kernels = list(CONV2D_KERNELS)
+        if len(conv_channels) != len(conv_kernels):
+            raise ValueError(f"conv_channels ({len(conv_channels)}) y conv_kernels "
+                f"({len(conv_kernels)}) deben tener la misma longitud."
+            )
+        if len(CONV2D_POOL_SPECS) != len(conv_channels):
+            raise ValueError("La estrategia de pooling no coincide con la cantidad de bloques.")
+
+        blocks: list[nn.Module] = []
+        c_in = in_channels #entrada del 1er bloque, 16 canales
+        for c_out, kernel, pool in zip(conv_channels, conv_kernels, CONV2D_POOL_SPECS):
+            blocks.append(self._make_block(c_in, c_out, kernel, pool))
+            c_in = c_out
+        self.conv = nn.Sequential(*blocks)
+
+        #La traza completa de formas:
+        #bloque 1: (B, 16, 50, 9) -> (B,  64, 25, 9)
+        #bloque 2:                  -> (B, 128, 12, 9)
+        #bloque 3:                  -> (B, 256,  6, 9)
+        #bloque 4:                  -> (B, 256,  3, 9)
+        #bloque 5:                  -> (B, 256,  1, 9)   # 3/2=1.5 -> floor -> 1
+        #bloque 6:                  -> (B, 256,  1, 9)   # sin pooling
+        #GAP:      -> (B, 256, 1, 1) -> squeeze -> (B, 256) -> fc -> (B, 1)
+        self.gap = nn.AdaptiveAvgPool2d(1)
+        self.drop1 = nn.Dropout(dropout)
+        self.fc = nn.Sequential(
+            nn.Linear(c_in, fc_units),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(fc_units, 1),
+        )
+
+    def _make_block(self, c_in: int, c_out: int, kernel: int, pool: tuple[int, int] | None) -> nn.Sequential:
+        layers: list[nn.Module] = [
+            nn.Conv2d(c_in, c_out, kernel_size=kernel, padding=kernel // 2),
+            nn.BatchNorm2d(c_out),
+            nn.ReLU(),
+        ]
+        if pool is not None:
+            layers.append(nn.MaxPool2d(kernel_size=pool, stride=pool)) #en ambas es (2,1), o sea reduzco la frecuencia a la mitad y el tiempo lo mantengo
+        return nn.Sequential(*layers)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Toma un batch de espectrogramas (B, 16, F, T) y devuelve (B, 1) con el logit de
+        "crisis" para cada uno.
+        """
+        x = self.conv(x)        # (B, 16, F, T) -> (B, 256, F', T')
+        x = self.gap(x)         # (B, 256, F', T') -> (B, 256, 1, 1)
+        x = x.squeeze(-1).squeeze(-1)  # -> (B, 256)
+        x = self.drop1(x)
+        x = self.fc(x)          # (B, 256) -> (B, 1)
+        return x
+
+    def predict_proba(self, x: torch.Tensor) -> torch.Tensor:
         return torch.sigmoid(self.forward(x))
 
 

@@ -14,6 +14,7 @@ import argparse
 import json
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import mne
@@ -32,9 +33,19 @@ from src.config import (
     ROBUST_QUANTILE_RANGE,
     SCALER,
     SCALER_STATS_FILE,
-#    SPLIT_FILE,  # Solo se usaba para el cálculo global de stats sin CV.
     STATS_SAMPLE_STRIDE,
     STATS_WINDOW_STRIDE,
+    STFT_BOUNDARY,
+    STFT_DETREND,
+    STFT_FMAX,
+    STFT_FMIN,
+    STFT_HOP,
+    STFT_NPERSEG,
+    STFT_PADDED,
+    STFT_POWER_REFERENCE_V2,
+    STFT_RETURN_ONESIDED,
+    STFT_SCALING,
+    STFT_WINDOW,
     STRIDE_SAMPLES,
     WIN_SAMPLES,
     WIN_SECONDS_EFFECTIVE,
@@ -243,9 +254,9 @@ def label_windows(windows_starts: np.ndarray, n_win: int, seizures: list[tuple[i
     return labels
 
 
-# Escalado robusto por canal
+# Estimación del escalador robusto por representación
 def preprocess_train_data(files: list[Path], seizures_by_file: dict[str, list[tuple[int, int]]],
-                          scaler: str = SCALER, verbose: bool = True) -> dict:
+                          scaler: str = SCALER, verbose: bool = True, *, processor: Callable[..., dict] | None = None) -> dict:
     """
     Recorre los archivos indicados, arma las ventanas filtradas y estima las estadísticas del RobustScaler por canal sobre TODAS esas ventanas:
     Devuelve un diccionario con las stats + el detalle de cuántos archivos/ventanas/puntos se usaron para estimar los cuantiles.
@@ -254,10 +265,12 @@ def preprocess_train_data(files: list[Path], seizures_by_file: dict[str, list[tu
     if scaler != "robust":
         raise ValueError(f"Scaler no soportado: {scaler!r}. Solo se admite 'robust'.")
 
-    # guardar todas las muestras temporales de train es inviable, así q acumulo una VERSIÓN SUBMUESTREADA de las ventanas:
+    # En 1D guardar todas las muestras temporales de train es inviable, así q acumulo una VERSIÓN SUBMUESTREADA de las ventanas:
     #   - 1 de cada STATS_WINDOW_STRIDE ventanas,
     #   - dentro de cada una, 1 de cada STATS_SAMPLE_STRIDE muestras.
     # Con 1/16 x 1/16 quedan ~55 M de valores (~220 MB en float32) y los cuantiles convergen al valor exacto del train completo: la mediana y el IQR son estadísticos robustos y un submuestreo uniforme no los sesga.
+    #En 2D se conservan todos los píxeles F×T de cada ventana elegida: la STFT solo tiene 50×9=450 celdas, por lo que este costo es
+    # razonable y evita sesgar el scaler a una única trama temporal.
     bloques: list[np.ndarray] = []  # un bloque (n_muestras_sub, 16 canales) por archivo
     ok_files_counter = 0 #contadores de auditoria
     number_of_windows = 0
@@ -266,49 +279,58 @@ def preprocess_train_data(files: list[Path], seizures_by_file: dict[str, list[tu
     
     # random number generator con una semilla fija para q sea reproducible!
     rng = np.random.default_rng(0)
+    processor = processor or process_edf
     
     #arranco el ciclo para leer los EEG de los pacientes uno por uno. Me fijo si tiene crisis
     for path in files:
         seizures = seizures_by_file.get(path.name, [])
         #preproceso mis datos (abro el archivo, divido en ventanas, NO ESCALO TODAVÍA)
-        res = process_edf(path, seizures, do_scale=False)
+        res = processor(path, seizures, do_scale=False)
         if not res["ok"]:
             if verbose:
                 print(f"   [skip] {path.parent.name}/{path.name}: {res['reason']}")
             continue
         
-        windows = res["windows"]  # (n_ventanas, 16 canales, 1310 muestras)
+        windows = res["windows"]  # (n_ventanas,16 canales, 1310 muestras) en 1D o (n_ventanas,16,50,9) en 2D
         if windows.shape[0] == 0:
             if verbose:
                 print(f"   [skip] {path.parent.name}/{path.name}: sin ventanas completas")
             continue
-        # Submuestreo aleatorio: 1 de cada STATS_WINDOW_STRIDE ventanas al azar; dentro de cada ventana, 1 de cada STATS_SAMPLE_STRIDE muestras al azar (no es estratificado igual,
-        # profe si llega a estar leyendo esto, no sé si debería hacerlo estratificado o no pero me parece que con que sea proporcionalmente 1/16 muestras al azar estoy bien)
+        # Submuestreo aleatorio: 1 de cada STATS_WINDOW_STRIDE ventanas al azar para CNN-1D y 2D
         # Un muestreo uniforme aleatorio no sesga los cuantiles (mediana/IQR) pq es robusto!
-        
+        # Una ventana elegida sigue representando toda su imagen STFT en la rama 2D, con sus 9 tramas temporales y todos los bins.
         n_kept = max(1, windows.shape[0] // STATS_WINDOW_STRIDE) #cuantas ventanas voy a tomar para el muestreo
         #uso mi random number generator y le paso: mis ventanas, el tamaño total del array (la cantidad de ventanas q voy a muestrear), replace False para q no se pueda elegir el mismo valor varias veces
         #esto me devuelve un array con el número de ventanas seleccionadas (por ejemplo [2, 18, 35...qsy])
         kept_idx = rng.choice(windows.shape[0], size=n_kept, replace=False)
         
-        n_off = max(1, WIN_SAMPLES // STATS_SAMPLE_STRIDE)  #1310/16 = 81 pq es división entera. cantidad de elementos x ventana q voy a tomar para el muestreo
-        #idem q arriba, offsets para a ser un array de 81 elementos, con números random seleccionados que van de 0 a 1310
-        offsets = rng.choice(windows.shape[2], size=n_off, replace=False)
-        
-        # windows[kept_idx] me descarta todas las ventanas q no salieron elegidas. Quedo con dimensiones (n_kept, 16, 1310)
-        # con [:, :, offsets], aplico una transformación sobre las 3 dimensiones. La 0 y la 1 las dejo igual (:), pero a la 2 (cantidad de elementos x ventana)
-        # sí la transformo, tomando los elementos q estén en los índices rarndom que salieron en offsets. Esto se aplica en todos los canales y todas las ventanas obvio
-        w_sub = windows[kept_idx][:, :, offsets] #paso a tener dimensiones (n_kept, 16, 81)
-        #acá tengo q hacer una reestructuración de mis datos pq el robustScaler me pide una tabla 2D tradicional, en donde cada canal sea una columna
-        #con el transpose paso a (ventanas, tiempo, canales). A eso lo guardo en la RAM como un array contiguo en memoria, y le hago el reshape (-1, 16). Exijo 16 columnas,
-        # y ese -1 es decir q se calcule automáticamente la cantidad de filas q hacen falta. Lo q hago es "aplastar" las primeras 2 dimensiones. Agarro todas las ventanas y todos
-        #los instantes de tiempo y los fundo en una sola lista. Me queda fila 0: ventana 0 valores en tiempo 0. Fila 1 ventana 0 valores en tiempo 1, ..., fila X ventana 1 valores en tiempo 0, y así
-        w_sub = np.ascontiguousarray(w_sub.transpose(0, 2, 1)).reshape(-1, len(VALID_CHANNELS))
+        # para 1D, dentro de cada ventana, submuestreo 1 de cada STATS_SAMPLE_STRIDE muestras al azar. No está estratificado (no mira las etiquetas de crisis o no crisis) y está bien
+        #pq solo necesita caracterizar la distribución de amplitud de la señal
+        if windows.ndim == 3:
+            n_off = max(1, WIN_SAMPLES // STATS_SAMPLE_STRIDE)  #1310/16 = 81 pq es división entera. cantidad de elementos x ventana q voy a tomar para el muestreo
+            #idem q arriba, offsets para a ser un array de 81 elementos, con números random seleccionados que van de 0 a 1310
+            offsets = rng.choice(windows.shape[2], size=n_off, replace=False)
+            
+            # windows[kept_idx] me descarta todas las ventanas q no salieron elegidas. Quedo con dimensiones (n_kept, 16, 1310)
+            # con [:, :, offsets], aplico una transformación sobre las 3 dimensiones. La 0 y la 1 las dejo igual (:), pero a la 2 (cantidad de elementos x ventana)
+            # sí la transformo, tomando los elementos q estén en los índices rarndom que salieron en offsets. Esto se aplica en todos los canales y todas las ventanas obvio
+            w_sub = windows[kept_idx][:, :, offsets] #paso a tener dimensiones (n_kept, 16, 81)
+            #acá tengo q hacer una reestructuración de mis datos pq el robustScaler me pide una tabla 2D tradicional, en donde cada canal sea una columna
+            #con el transpose paso a (ventanas, tiempo, canales). A eso lo guardo en la RAM como un array contiguo en memoria, y le hago el reshape (-1, 16). Exijo 16 columnas,
+            # y ese -1 es decir q se calcule automáticamente la cantidad de filas q hacen falta. Lo q hago es "aplastar" las primeras 2 dimensiones. Agarro todas las ventanas y todos
+            #los instantes de tiempo y los fundo en una sola lista. Me queda fila 0: ventana 0 valores en tiempo 0. Fila 1 ventana 0 valores en tiempo 1, ..., fila X ventana 1 valores en tiempo 0, y así
+            w_sub = np.ascontiguousarray(w_sub.transpose(0, 2, 1)).reshape(-1, len(VALID_CHANNELS))
+        elif windows.ndim == 4:
+            # conservo toda la ventana, sin recortarle los pixeles, cosa de no sesgar el scales a una única trama temporal
+            w_sub = windows[kept_idx]
+            w_sub = np.ascontiguousarray(w_sub.transpose(0, 2, 3, 1)).reshape(-1, len(VALID_CHANNELS))
+        else:
+            raise ValueError("La representación debe tener forma (W,C,N) o (W,C,F,T).")
         #guardo esa tabla 2D (corresponde a un solo archivo de un solo paciente) adentro de la lista bloques
         bloques.append(w_sub)
         #actualizo mis contadores de auditoría!
         number_of_windows += windows.shape[0]
-        number_of_samples += windows.shape[0] * windows.shape[2]
+        number_of_samples += windows.shape[0] * int(np.prod(windows.shape[2:]))
         number_of_data_points += w_sub.shape[0]
         ok_files_counter += 1
         if verbose: #por default es true pq quiero ver q anda pasando
@@ -398,14 +420,14 @@ def load_scaler_stats(path: Path = SCALER_STATS_FILE) -> dict | None:
     return stats
 
 
-def apply_scaler(windows: np.ndarray, stats: dict | None) -> np.ndarray:
+def apply_scaler(x: np.ndarray, stats: dict | None) -> np.ndarray:
     """
-    escalado robusto por canal usando las stats: x' = (x - mediana_c) / IQR_c
-    Matemáticamente idéntico a RobustScaler.transform() de scikit-learn usando las stats guardadas en el npz. Si stats es None (no hay stats o no se pidió),
-    devuelve las ventanas sin tocar.
+    Escalado robusto por canal usando las stats: x' = (x - mediana_c) / IQR_c
+
+    Sirve para CNN-1D (entrada (W, C, N)) y CNN-2D (entrada (W, C, F, T)): la única diferencia es cuántas dimensiones extra hay después del eje de canales
     """
-    if stats is None or windows.shape[0] == 0:
-        return windows
+    if stats is None or x.shape[0] == 0:
+        return x
 
     expected_channels = len(VALID_CHANNELS)
     channels = stats.get("channels")
@@ -417,12 +439,16 @@ def apply_scaler(windows: np.ndarray, stats: dict | None) -> np.ndarray:
         raise ValueError("Las estadísticas del scaler tienen dimensiones inválidas")
     if not np.isfinite(median).all() or not np.isfinite(iqr).all() or (iqr < 0).any():
         raise ValueError("Las estadísticas del scaler contienen valores inválidos")
-    if windows.ndim != 3 or windows.shape[1] != expected_channels:
-        raise ValueError("Las ventanas no tienen la cantidad esperada de canales")
-    
-    median = median[:, None].astype(np.float32)  # median es un vector de 16 números (una mediana x canal), están ordenadas en en orden de los canales. Le añado una nueva dimensión
-    #así median queda de (16, 1) y se alínea (desde la derecha) con w que es (numero_de_ventanas, 16, 1310). Los 16 quedan alineaditos
-    iqr = iqr[:, None].astype(np.float32)        # IQR por canal (hago lo mismo q hice con median recién)
+    if x.ndim not in (3, 4) or x.shape[1] != expected_channels:
+        raise ValueError("La entrada no tiene la forma esperada (W, C, ...)")
+
+    # median es un vector de 16 números (una mediana x canal), ordenadas en el orden de los
+    # canales. Le añado dimensiones extra de tamaño 1 para que se alínee (desde la derecha)
+    # con el eje de canales de la entrada: queda (16, 1) para 1D (W,C,N) y (16, 1, 1) para
+    # 2D (W,C,F,T). Así los 16 quedan alineaditos sin mezclar un canal con otro.
+    trailing = (1,) * (x.ndim - 2) #x.ndim es o 3 o 4 y en función de eso añado 1 o 2 al padding a la derecha
+    median = median.reshape((expected_channels,) + trailing).astype(np.float32)
+    iqr = iqr.reshape((expected_channels,) + trailing).astype(np.float32)   # IQR por canal (hago lo mismo q hice con median recién)
 
     denom = np.where(iqr == 0, np.float32(1.0), iqr)#evito dividir por 0 entonces si en algún canal x error quedó el iqr 0 (sería q tuvo valores ctes todo el tiempo), lo seteo en 1
 
@@ -460,8 +486,8 @@ def apply_scaler(windows: np.ndarray, stats: dict | None) -> np.ndarray:
     #        ... y así con cada canal y cada ventana.
     #
     #   Después se divide cada valor por denom[canal] (el IQR de ESE canal), y listo: cada canal queda centrado y re-escalado por SU propia mediana e IQR, sin que un canal se mezcle con otro.
-    # Todo se hace en float32 e in-place: así NO materializo copias float64 de las ventanas (ahorra ~2-4x RAM en archivos largos).
-    w = windows.astype(np.float32, copy=True)
+    # las cosas se hacen en float32 e in-place: así NO materializo copias float64 de las ventanas (ahorra ~2-4x RAM en archivos largos).
+    w = x.astype(np.float32, copy=True)
     w -= median
     w /= denom
     return w
@@ -518,19 +544,92 @@ def process_edf(path, seizures: list[tuple[int, int]], *, fs: int = FS, win_samp
     except Exception as exc:
         return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
 
-# HELPERS DEL CLI---------------------------------------------------------------------
 
-
-def compute_stats_for_patients(data_dir: Path | str, patients: list[str], *, split: dict | None = None, out: Path | None = None, limit: int | None = None, verbose: bool = True, ) -> dict:
-    """Computa las stats del RobustScaler usando los archivos de patients.
-
-    Cada fold debe calcular mediana/IQR con los pacientes de su TRAIN, nunca con el scaler global
-    (que vería a los pacientes de validación a través del escalado y filtraría información syua al entrenamiento).
-    Devuelve el dict de stats y persiste el .npz en la ruta de out
-
-    - `split`: dict de split del fold (opcional). Si se pasa, su id se embebe en las stats para que coincida con el del checkpoint del fold.
-    - `limit`: trunca a los primeros N archivos (solo para smoke-tests)
+# Representación tiempo-frecuencia 
+def stft_log_power(windows: np.ndarray, *, fs: int = FS, nperseg: int = STFT_NPERSEG, hop: int = STFT_HOP, window: str = STFT_WINDOW,
+    fmin: float = STFT_FMIN, fmax: float = STFT_FMAX) -> np.ndarray:
+    """Log-potencia STFT con referencia física fija: (W,C,N) -> (W,C,F,T). --> (windows, channels, 129, 50)
     """
+    if windows.ndim != 3:
+        raise ValueError("windows debe tener forma (W, C, N)")
+    if nperseg <= 0 or hop <= 0 or hop > nperseg:
+        raise ValueError("Parámetros STFT inválidos")
+    
+    noverlap = nperseg - hop #cantidad de muestras compartidas entre tramas consecutivas
+    
+    #acá calculo la stft. freqs son los valores de frecuencia de cada bin (129). _ es el array de tiempos pero no me interesa por eso pongo el guión para descartarlo
+    #zxx es el nombre por convención que se le pone a la matriz de coeficientes del espectrograma, de forma (windows, channels, 129, 9)
+    freqs, _, zxx = scipy.signal.stft(windows, fs=fs, window=window, nperseg=nperseg, noverlap=noverlap, nfft=nperseg, detrend=STFT_DETREND, return_onesided=STFT_RETURN_ONESIDED,
+        boundary=STFT_BOUNDARY, padded=STFT_PADDED, axis=-1, scaling=STFT_SCALING,) #axis =-1 indica que el tiempo es el último eje (N). Scaling='spectrum' hace q |zxx|^2 quede en V^2
+    
+    # Paso de magnitus a potencia. abs(zxx) es la amplitud en voltios, power es voltios cuadrados y es la potencia
+    power = np.square(np.abs(zxx))
+    
+    #acá hago la compresión logarítmica. Como los valores de potencia abarcan muchos órdenes de magnitud (de ~1e-16 a ~1e-6 V²) y encima están sesgados, un pico grande aplasta a los chicos
+    #en una escala lineal, y la red termina ignorando variaciones sutiles q sí importan. El log comprime el rango dinámico
+    #el argumento del log tiene q se admiensional, y además hago un reescalado dividiendo por un microvoltio, porque si no hago el reescalado la compresión logarítmica queda casi lineal
+    #porque el log de 1e-12 es aproximadamente el mismo valor, en cambio si divido y reescalo los valores q entran al log son más grandes y ahí la compresión sí funciona!
+    log_power = np.log1p(power / STFT_POWER_REFERENCE_V2).astype(np.float32) #uso log natural pero técnicamente da lo mismo si uso en base 10
+    
+    # Recorte a la banda útil del filtro usando una máscara booleana. fmin=0.5 Hz, con resolución de 1 Hz, incluye el primer bin de 1 Hz y excluye explícitamente el bin DC de 0 Hz.
+    mask = (freqs >= fmin) & (freqs <= fmax)
+    return log_power[:, :, mask, :] #me quedo solo con esos bins (W,C,50,9)
+
+
+def spectrogram_shape(*, fs: int = FS, nperseg: int = STFT_NPERSEG, hop: int = STFT_HOP,
+                      win_samples: int = WIN_SAMPLES, fmin: float = STFT_FMIN,
+                      fmax: float = STFT_FMAX) -> tuple[int, int]:
+    """Forma (F, T) del espectrograma recortado para una ventana de `win_samples`. Debería ser (50, 9).
+
+    Se usa para armar la entrada de la CNN-2D (shapes de FLOPs/latencia y smoke-tests) sin
+    procesar señal real. Debe coincidir exactamente con la salida de stft_log_power.
+    """
+    freqs = scipy.fft.rfftfreq(nperseg, 1.0 / fs)
+    mask = (freqs >= fmin) & (freqs <= fmax)
+    n_freq = int(mask.sum())
+    n_time = 1 + (win_samples - nperseg) // hop
+    return n_freq, n_time
+
+
+#esto es lo q me llama posta el data.py
+def process_edf_2d(path, seizures: list[tuple[int, int]], *, fs: int = FS, win_samples: int = WIN_SAMPLES,
+                   stride: int = STRIDE_SAMPLES, scaler_stats: dict | None = None, do_scale: bool = True) -> dict:
+    """Procesa un archivo EDF para la CNN-2D. Reutiliza process_edf para cargar canales, filtrar, segmentar y etiquetar. Después
+    transforma las mismas ventanas a log-potencia STFT y aplica las estadísticas 2D.
+    """
+    #acá, yo implemento el filtro butterworth, pero no es un recorte fijo sino que atenúa progresivamente, lo que significa que por encima de 50Hz sigue
+    #habiendo energía, si bien está reducida. Eso significa q la STFT me va a calcular energía en los bins 51, 52, etc. Por eso, necesito el crop de la STFT como complemento
+    #para que fije la dimensionalidad de entrada (50 bins, porque sino la STFT genera 129). Necesito AMBAS COSAS de forma complementaria, pq si 
+    #solo hago crop y no atenúo, se me hace leakage porque se filtra energía hacia los bins vecinos. Además, para no calcular la mediana e IQR sobre una señal dominada x artefactos
+    result = process_edf(path, seizures, fs=fs, win_samples=win_samples, stride=stride, do_scale=False,)
+    if not result["ok"]:
+        return result
+
+    try:
+        specs = stft_log_power(result["windows"], fs=fs)
+        if do_scale:
+            specs = apply_scaler(specs, scaler_stats)
+        #el **result expande todas las claves y valores de result dentro de un nuevo diccionario, y "windows": specs agrega o sobrescribe la clave "windows"
+        #en este caso la sobreescribe, preemplazando las ventanas por los espectrogramas
+        return {**result, "windows": specs}
+    except Exception as exc:
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
+def compute_stats_for_patients(data_dir: Path | str, patients: list[str], *, split: dict | None = None,
+                               out: Path | None = None, limit: int | None = None,
+                               verbose: bool = True, representation: str = "1d") -> dict:
+    """Ajusta el scaler usando los archivos de entrenamiento indicados.
+
+    ``representation`` elige el procesamiento: "1d" (señal cruda) o "2d" (espectrograma STFT de log-potencia). Cada fold calcula mediana/IQR sobre su train
+    """
+    if representation == "2d":
+        processor = process_edf_2d
+    elif representation == "1d":
+        processor = process_edf
+    else:
+        raise ValueError(f"representation debe ser '1d' o '2d', no {representation!r}")
+
     data_dir = Path(data_dir)
     annotations = load_annotations(data_dir)
 
@@ -552,14 +651,14 @@ def compute_stats_for_patients(data_dir: Path | str, patients: list[str], *, spl
                 seizures_by_file[fname] = seizure_intervals
 
     if verbose:
-        print(f"\nComputando stats del scaler (scaler='{SCALER}') sobre "
+        print(f"\nComputando stats del scaler {representation} (scaler='{SCALER}') sobre "
               f"{len(files)} archivos de {len(patients)} pacientes...")
 
-    stats = preprocess_train_data(files, seizures_by_file, verbose=verbose)
+    stats = preprocess_train_data(files, seizures_by_file, verbose=verbose, processor=processor)
     stats["protocol_version"] = PROTOCOL_VERSION
     stats["split_id"] = split_id(split) if split is not None else ""
     stats["scaler_id"] = scaler_id(stats)
-    stats["preprocessing_config"] = preprocessing_config()
+    stats["preprocessing_config"] = preprocessing_config(representation)
 
     if out is not None:
         # Guarda las estadísticas en la ruta pedida (p. ej. para reproducir un fold).
@@ -567,30 +666,6 @@ def compute_stats_for_patients(data_dir: Path | str, patients: list[str], *, spl
         if verbose:
             print(f"Stats guardadas en: {out}")
     return stats
-
-
-#NO SE EJECUTA EN EL FLUJO ACTUAL DE CROSS VALIDATION, LO DEJO POR COMPATIBILIDAD Y POR SI EN ALGÚN MOMENTO QUIERO VOLVER PARA ATRÁS A UN ENTRENAMIENTO SIN CV
-def compute_stats(data_dir: Path, split_file: Path, limit: int | None, patients: list[str] | None, out: Path = SCALER_STATS_FILE,) -> None:
-    """stats del escalador sobre el TRAIN del split fijo (split.json)."""
-    # Lee el split para saber qué pacientes forman el train del scaler.
-    split = json.loads(split_file.read_text(encoding="utf-8"))
-    train_patients = list(split["train"])
-
-    # Filtro opcional de pacientes (se conserva por compatibilidad con el CLI).
-    if patients:
-        wanted = set(patients)
-        train_patients = [p for p in train_patients if p in wanted]
-        if not train_patients:
-            sys.exit("Ningún archivo de los pacientes pedidos quedó en TRAIN.")
-
-    stats = compute_stats_for_patients(
-        data_dir, train_patients, split=split, out=out, limit=limit,
-    )
-
-    print("\nmediana por canal (center_):", np.array2string(stats["median"], precision=3, suppress_small=False))
-    print("IQR por canal (scale_):     ", np.array2string(stats["iqr"], precision=3, suppress_small=False))
-    print(f"Ventanas de train usadas: {stats['n_windows']} | archivos: {stats['n_files']}")
-    print(f"(mediana e IQR estimados sobre {stats['n_points']} puntos submuestreados)")
 
 def test_file_cli(data_dir: Path, edf_path: str, scaler_stats_path: Path = SCALER_STATS_FILE,) -> None:
     """CLI --test-file: procesa un único EDF y muestra un resumen (smoke-test)."""

@@ -210,7 +210,8 @@ def _sha256_json(payload: dict) -> str:
 
 
 def run_fold(config_id: str, config: dict, fold: dict,fold_split: dict, *, data_dir: Path | str, out_dir: Path,
-    device: str | None = None, seed: int = CV_SEED, epochs: int = EPOCHS, limit_files: int | None = None,) -> dict:
+    device: str | None = None, seed: int = CV_SEED, epochs: int = EPOCHS, limit_files: int | None = None,
+    arch: str = "1d") -> dict:
     """Ejecuta un fold completo y devuelve sus métricas, que aggregate después juntaen media ± std.
     """
     fold_idx = fold["fold"]
@@ -219,12 +220,12 @@ def run_fold(config_id: str, config: dict, fold: dict,fold_split: dict, *, data_
     ckpt = run_dir / f"fold{fold_idx}.pt"
 
     # mediana/IQR calculadas SOLO con el train de este fold.
-    scaler_stats = compute_stats_for_patients(data_dir, fold["train"], split=fold_split, limit=limit_files, verbose=False)
+    scaler_stats = compute_stats_for_patients(data_dir, fold["train"], split=fold_split, limit=limit_files, verbose=False, representation=arch)
 
     # mismo criterio de selección en el entrenamiento que el flujo normal.
     train_summary = train_model(data_dir=data_dir, split=fold_split, scaler_stats=scaler_stats, out=ckpt,
         device=device, loss=config["loss"], focal_alpha=config["focal_alpha"], focal_gamma=config["focal_gamma"],
-        epochs=epochs, seed=seed, limit_files=limit_files, resume=True,)
+        epochs=epochs, seed=seed, limit_files=limit_files, resume=True, arch=arch)
 
     #vuelvo a cargar el checkpoint elegido y calculo las métricas finales del fold sobre su validación
     # return_predictions=True además expone las probs/etiquetas crudas de cada ventana, que guardo para poder reanalizar el sesgo de umbral sin volver a evaluar
@@ -308,13 +309,11 @@ def select_best(summary: dict, metric: str = "auprc") -> str:
 
 
 def refit_final(config: dict, dev_patients: list[str] ,base_split: dict, *, data_dir: Path | str, out: Path, device: str | None = None, seed: int = CV_SEED,
-    epochs: int = EPOCHS, refit_threshold: float = THRESHOLD,) -> dict:
+    epochs: int = EPOCHS, refit_threshold: float = THRESHOLD, arch: str = "1d") -> dict:
     #Refit de la configuración ganadora sobre todo el pool de desarrollo
     final_split = build_fold_split(base_split, dev_patients, [])
 
-    scaler_stats = compute_stats_for_patients(
-        data_dir, dev_patients, split=final_split, verbose=False,
-    )
+    scaler_stats = compute_stats_for_patients(data_dir, dev_patients, split=final_split, verbose=False, representation=arch)
 
     train_summary = train_model(
         data_dir=data_dir,
@@ -329,6 +328,7 @@ def refit_final(config: dict, dev_patients: list[str] ,base_split: dict, *, data
         seed=seed,
         fixed_op_threshold=refit_threshold,
         resume=True,
+        arch=arch,
     )
 
     test_res = evaluate_checkpoint_on_split(
@@ -342,7 +342,8 @@ def refit_final(config: dict, dev_patients: list[str] ,base_split: dict, *, data
 
 
 def run_refit(config_id: str, *, data_dir: Path | str, split_file: Path | str = SPLIT_FILE, out_dir: Path | str = CV_OUT_DIR,
-    device: str | None = None, seed: int = CV_SEED, epochs: int | None = None, refit_threshold: float | None = None,) -> dict:
+    device: str | None = None, seed: int = CV_SEED, epochs: int | None = None, refit_threshold: float | None = None,
+    arch: str = "1d") -> dict:
     """Refit de una configuración sobre todo el pool de desarrollo + evaluación de test, sin reentrenar los folds.
 
     El umbral y la cantidad de épocas se infieren de los `fold*.result.json` ya guardados de esa configuración
@@ -378,7 +379,7 @@ def run_refit(config_id: str, *, data_dir: Path | str, split_file: Path | str = 
     refit = refit_final(
         CONFIG_REGISTRY[config_id], dev_patients, base_split,
         data_dir=data_dir, out=refit_out, device=device,
-        seed=seed, epochs=epochs, refit_threshold=refit_threshold,
+        seed=seed, epochs=epochs, refit_threshold=refit_threshold, arch=arch,
     )
     refit_result = {
         "checkpoint": str(refit_out),
@@ -416,7 +417,7 @@ def run_select_best(*, out_dir: Path | str = CV_OUT_DIR, config_ids: list[str] |
 def run_cv(*, data_dir: Path | str, split_file: Path | str = SPLIT_FILE, out_dir: Path | str = CV_OUT_DIR,
     K: int = CV_FOLDS, seed: int = CV_SEED, config_ids: list[str] | None = None, device: str | None = None,
     epochs: int = EPOCHS, refit_epochs: int | None = None, limit_files: int | None = None, keep_checkpoints: bool = True,
-    skip_refit: bool = False,) -> dict:
+    skip_refit: bool = False, arch: str = "1d") -> dict:
     """Orquesta la CV completa, devuelve el resumen
 
     Salidas en `out_dir`:
@@ -467,6 +468,7 @@ def run_cv(*, data_dir: Path | str, split_file: Path | str = SPLIT_FILE, out_dir
         "refit_epochs": refit_epochs,
         "limit_files": limit_files,
         "keep_checkpoints": keep_checkpoints,
+        "arch": arch,
         "source_sha256": {
             str(path.relative_to(Path(__file__).resolve().parent.parent)): _sha256_file(path)
             for path in sorted(Path(__file__).resolve().parent.glob("*.py"))
@@ -505,7 +507,7 @@ def run_cv(*, data_dir: Path | str, split_file: Path | str = SPLIT_FILE, out_dir
             fold_split = build_fold_split(base_split, fold["train"], fold["val"])
             print(f"\n[{cid}] fold {fold['fold']}: train={len(fold['train'])} pacientes, " f"val={len(fold['val'])}")
             
-            result = run_fold(cid, CONFIG_REGISTRY[cid], fold, fold_split, data_dir=data_dir, out_dir=out_dir, device=device, seed=seed, epochs=epochs, limit_files=limit_files)
+            result = run_fold(cid, CONFIG_REGISTRY[cid], fold, fold_split, data_dir=data_dir, out_dir=out_dir, device=device, seed=seed, epochs=epochs, limit_files=limit_files, arch=arch)
             per_config[cid].append(result)
             #acá guardo el resultado del fold en un json, y borro el checkpoint de resume (ya no hace falta)
             _write_json_atomic(fold_result_path, result)
@@ -540,7 +542,7 @@ def run_cv(*, data_dir: Path | str, split_file: Path | str = SPLIT_FILE, out_dir
             refit = refit_final(
                 CONFIG_REGISTRY[best], dev_patients, base_split,
                 data_dir=data_dir, out=refit_out, device=device,
-                seed=seed, epochs=refit_epochs, refit_threshold=refit_threshold,
+                seed=seed, epochs=refit_epochs, refit_threshold=refit_threshold, arch=arch,
             )
             refit_result = {
                 "checkpoint": str(refit_out),
@@ -650,6 +652,8 @@ def parse_args() -> argparse.Namespace:
     parser.set_defaults(keep_checkpoints=True)
     parser.add_argument("--skip-refit", action="store_true",
                         help="Saltear el refit final y la evaluación de test.")
+    parser.add_argument("--arch", type=str, default="1d", choices=["1d", "2d"],
+                        help="Arquitectura a comparar: '1d' (señal cruda) o '2d' (espectrograma STFT).")
     args = parser.parse_args()
     if args.folds <= 1:
         parser.error("--folds debe ser mayor que 1")
@@ -670,7 +674,8 @@ def main() -> None:
             return
         if args.refit_only:
             result = run_refit(args.refit_only, data_dir=args.data_dir, split_file=args.split_file, out_dir=args.out_dir,
-                device=args.device, seed=args.seed, epochs=args.refit_epochs, refit_threshold=args.refit_threshold)
+                device=args.device, seed=args.seed, epochs=args.refit_epochs, refit_threshold=args.refit_threshold,
+                arch=args.arch)
             print_cv_summary(result)
             return
         result = run_cv(data_dir=args.data_dir, split_file=args.split_file, out_dir=args.out_dir,
@@ -678,6 +683,7 @@ def main() -> None:
             device=args.device, epochs=args.epochs, refit_epochs=args.refit_epochs, limit_files=args.limit_files,
             keep_checkpoints=args.keep_checkpoints,
             skip_refit=args.skip_refit,
+            arch=args.arch,
         )
     except (RuntimeError, ValueError) as exc:
         sys.exit(str(exc))

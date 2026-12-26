@@ -9,9 +9,9 @@
 
 Uso
 ---
-    python -m src.cv_bias --out-dir cv_run --epoch-bias
-    python -m src.cv_bias --out-dir cv_run --threshold-bias
-    python -m src.cv_bias --out-dir cv_run --epoch-bias --configs focal_a025
+    python -m src.cv_bias --out-dir cv_run_1d --epoch-bias
+    python -m src.cv_bias --out-dir cv_run_1d --threshold-bias
+    python -m src.cv_bias --out-dir cv_run_1d --epoch-bias --configs focal_a025
 
 La salida se escribe en ``<out-dir>/cv_bias_report.json`` y se imprime en pantalla.
 """

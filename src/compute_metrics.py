@@ -7,6 +7,7 @@ Métricas de cómputo del modelo (hardware-independientes y dependientes).
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 
 import numpy as np
 import psutil
@@ -98,4 +99,75 @@ def measure_inference_latency(model: nn.Module, sample_input: torch.Tensor, devi
         "ms_per_window_mean": ms_mean,
         "ms_per_window_p95": ms_p95,
         "seconds_per_hour_of_eeg": seconds_per_hour,
+    }
+
+
+def measure_preprocessing_latency(transform: Callable[[np.ndarray], np.ndarray], sample_windows: np.ndarray, *, warmup: int = 3, reps: int = 20) -> dict:
+    """Mide una transformación de representación sobre ventanas EEG en CPU.
+
+    `sample_windows` tiene forma (batch, canales, muestras). Para comparar los brazos,`transform` debe incluir el escalado y, en el caso 2D, la STFT.
+    """
+    if warmup < 0 or reps <= 0 or sample_windows.shape[0] <= 0:
+        raise ValueError("warmup debe ser >= 0, reps > 0 y el batch no puede estar vacío")
+
+    for _ in range(warmup):
+        transform(sample_windows)
+
+    batch_ms: list[float] = []
+    for _ in range(reps):
+        t0 = time.perf_counter()
+        transform(sample_windows)
+        batch_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    batch_size = sample_windows.shape[0]
+    return {
+        "ms_per_window_mean": float(np.mean(batch_ms) / batch_size),
+        "ms_per_window_p95": float(np.percentile(batch_ms, 95) / batch_size),
+    }
+
+
+def measure_inference_pipeline_latency(model: nn.Module,
+                                      transform: Callable[[np.ndarray], np.ndarray],
+                                      sample_windows: np.ndarray, device: str, *,
+                                      warmup: int = 3, reps: int = 20) -> dict:
+    """Mide transformación de entrada + forward, excluyendo filtrado/segmentación EDF.
+
+    Esta medición incorpora STFT y escalado del brazo 2D, o escalado del brazo 1D, antes
+    de ejecutar el modelo. El resultado no representa el costo completo de leer y filtrar
+    un EDF; esas etapas deben reportarse aparte si se evalúa latencia de extremo a extremo.
+    """
+    if warmup < 0 or reps <= 0 or sample_windows.shape[0] <= 0:
+        raise ValueError("warmup debe ser >= 0, reps > 0 y el batch no puede estar vacío")
+
+    model.eval()
+
+    def run_pipeline() -> None:
+        represented = transform(sample_windows)
+        batch = torch.from_numpy(np.ascontiguousarray(represented)).to(device)
+        model(batch)
+
+    with torch.no_grad():
+        for _ in range(warmup):
+            run_pipeline()
+        if device == "cuda":
+            torch.cuda.synchronize()
+
+        batch_ms: list[float] = []
+        for _ in range(reps):
+            if device == "cuda":
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            run_pipeline()
+            if device == "cuda":
+                torch.cuda.synchronize()
+            batch_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    batch_size = sample_windows.shape[0]
+    mean_ms = float(np.mean(batch_ms) / batch_size)
+    p95_ms = float(np.percentile(batch_ms, 95) / batch_size)
+    windows_per_hour = (3600.0 * FS) / STRIDE_SAMPLES
+    return {
+        "ms_per_window_mean": mean_ms,
+        "ms_per_window_p95": p95_ms,
+        "seconds_per_hour_of_eeg": mean_ms * windows_per_hour / 1000.0,
     }

@@ -1,13 +1,10 @@
 [project]
-name = "deteccion-crisis-eeg-cnn1d"
+name = "comparacion-cnn-eeg"
 version = "0.1.0"
-description = "Detección automática de eventos epilépticos en señales EEG mediante una CNN-1D."
+description = "Comparación de CNN-1D y CNN-2D para detectar crisis epilépticas en señales EEG."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi==0.143.1",
-    "uvicorn[standard]==0.54.0",
-    "python-multipart==0.0.32",
     "matplotlib==3.10.8",
     "mne==1.13.2",
     "numpy==2.4.4",
@@ -22,7 +19,6 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest==9.2.0",
-    "httpx2==2.16.0",
 ]
 
 [build-system]

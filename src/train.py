@@ -23,6 +23,7 @@ import torch.optim as optim
 
 from src.config import (
     BATCH_SIZE,
+    CONV2D_KERNELS,
     CONV_CHANNELS,
     CONV_KERNELS,
 #    DATASET_DIR,  # Solo se usaba en el CLI de entrenamiento individual.
@@ -55,6 +56,8 @@ from src.compute_metrics import (
     count_parameters,
     measure_flops,
     measure_inference_latency,
+    measure_inference_pipeline_latency,
+    measure_preprocessing_latency,
     peak_ram_mb,
 )
 from src.data import build_splits_dataloaders, compute_positive_weight
@@ -64,7 +67,12 @@ from src.metrics import (
     select_event_operating_point,
     select_lowest_false_alarm_point,
 )
-from src.model import SeizureCNN
+from src.model import SeizureCNN, SeizureCNN2D
+from src.preprocessing import (
+    apply_scaler,
+    spectrogram_shape,
+    stft_log_power,
+)
 # from src.preprocessing import load_scaler_stats  # CLI histórico desactivado.
 from src.protocol import (
     THRESHOLD_GRID,
@@ -207,28 +215,40 @@ def save_checkpoint( path: Path, model: nn.Module,scaler_stats: dict, *, split: 
     op_threshold: float | None, op_metrics: dict | None, event_feasible: bool,
     validation_auprc: float | None, selection_metric: str, training_config: dict,
     loss: str = LOSS, focal_gamma: float | None = FOCAL_GAMMA,
-    focal_alpha: float | None = FOCAL_ALPHA,) -> None:
+    focal_alpha: float | None = FOCAL_ALPHA, arch: str = "1d") -> None:
     """
     Guarda lo necesario para re-usar el modelo sin re-entrenar:
 
       - model_state_dict: los valores de TODOS los pesos (la "memoria" aprendida);
       - config del modelo: listas de canales/kernels, fc_units, dropout, etc. (para reconstruir la arquitectura idéntica al cargar);
-      - scaler_stats: mediana/IQR por canal del RobustScaler (para que inference escale las ventanas nuevas EXACTAMENTE igual que en train);
+      - scaler_stats: mediana/IQR por canal del RobustScaler (para aplicar exactamente la misma transformación en evaluación);
        - metadata: época, losses de selección, pos_weight y seed.
 
     El checkpoint guarda el momento seleccionado por el criterio clínico de validación. `best_val_loss` es el mínimo global usado para early stopping;
     `checkpoint_val_loss` es el loss de la época clínica seleccionada.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    model_config = {
-        "in_channels": N_CHANNELS,
-        "conv_channels": list(CONV_CHANNELS),
-        "conv_kernels": list(CONV_KERNELS),
-        "fc_units": FC_UNITS,
-        "dropout": DROPOUT,
-    }
+    if arch == "2d":
+        model_config = {
+            "arch": arch,
+            "in_channels": N_CHANNELS,
+            "conv_channels": list(CONV_CHANNELS),
+            "conv_kernels": list(CONV2D_KERNELS),
+            "fc_units": FC_UNITS,
+            "dropout": DROPOUT,
+        }
+    else:
+        model_config = {
+            "arch": arch,
+            "in_channels": N_CHANNELS,
+            "conv_channels": list(CONV_CHANNELS),
+            "conv_kernels": list(CONV_KERNELS),
+            "fc_units": FC_UNITS,
+            "dropout": DROPOUT,
+        }
     compatibility = compatibility_config(split,scaler_stats,model_config=model_config,event_config=event_config,
-        max_false_alarms_per_hour=MAX_FALSE_ALARMS_PER_HOUR, threshold_grid=THRESHOLD_GRID, seed=seed,)
+        max_false_alarms_per_hour=MAX_FALSE_ALARMS_PER_HOUR, threshold_grid=THRESHOLD_GRID, seed=seed,
+        representation="2d" if arch == "2d" else "1d",)
     
     checkpoint = {
         "format_version": 4,
@@ -316,7 +336,8 @@ def train_model(*, data_dir: Path | str, split: dict, scaler_stats: dict, out: P
     device: str | None = None, loss: str = LOSS, focal_alpha: float | None = FOCAL_ALPHA, focal_gamma: float | None = FOCAL_GAMMA,
     batch_size: int = BATCH_SIZE, lr: float = LEARNING_RATE, weight_decay: float = WEIGHT_DECAY, epochs: int = EPOCHS,
     patience: int = PATIENCE, neg_pos_ratio: float = NEG_POS_RATIO, noise_std: float = NOISE_STD, num_workers: int = NUM_WORKERS,
-    seed: int = SEED, limit_files: int | None = None, fixed_op_threshold: float | None = None, resume: bool = False,) -> dict:
+    seed: int = SEED, limit_files: int | None = None, fixed_op_threshold: float | None = None, resume: bool = False,
+    arch: str = "1d") -> dict:
     """Entrena la CNN sobre el split y guarda el checkpoint + su historial.
 
     Modos de operación:
@@ -339,12 +360,13 @@ def train_model(*, data_dir: Path | str, split: dict, scaler_stats: dict, out: P
         raise RuntimeError("El scaler no contiene scaler_id. Regeneralo.")
     if scaler_stats["scaler_id"] != scaler_id(scaler_stats):
         raise RuntimeError("El scaler tiene un scaler_id inconsistente. Regeneralo.")
-    if scaler_stats.get("preprocessing_config") != preprocessing_config():
+    if scaler_stats.get("preprocessing_config") != preprocessing_config("2d" if arch == "2d" else "1d"):
         raise RuntimeError("El scaler fue creado con otro preprocesamiento. Regeneralo.")
 
     loaders = build_splits_dataloaders(data_dir, split, scaler_stats, batch_size=batch_size,
         num_workers=num_workers, neg_pos_ratio=neg_pos_ratio, seed=seed,
-        noise_std=noise_std, limit_files=limit_files,)
+        noise_std=noise_std, limit_files=limit_files,
+        mode="2d" if arch == "2d" else "1d",)
     train_ds = loaders["train"]["dataset"]
     train_loader = loaders["train"]["dataloader"]
     val_ds = loaders["val"]["dataset"]
@@ -368,11 +390,18 @@ def train_model(*, data_dir: Path | str, split: dict, scaler_stats: dict, out: P
     print(f"batch_size={batch_size}  lr={lr}  weight_decay={weight_decay}  "
         f"epochs={epochs}  patience={patience}")
 
-    model = SeizureCNN().to(device)
+    if arch == "2d":
+        model = SeizureCNN2D().to(device)
+        input_shape = (1, N_CHANNELS, *spectrogram_shape()) #el shaper permite contar flops y macs del modelo sin necesitar datos.
+    elif arch == "1d":
+        model = SeizureCNN().to(device)
+        input_shape = (1, N_CHANNELS, WIN_SAMPLES)
+    else:
+        raise ValueError(f"arch debe ser '1d' o '2d', no {arch!r}")
 
     # Reporte de cómputo
     params_info = count_parameters(model)
-    flops_info = measure_flops(model, (1, N_CHANNELS, WIN_SAMPLES))
+    flops_info = measure_flops(model, input_shape)
     hardware_info = {
         "device": device,
         "gpu_name": torch.cuda.get_device_name(0) if device == "cuda" else None,
@@ -607,7 +636,7 @@ def train_model(*, data_dir: Path | str, split: dict, scaler_stats: dict, out: P
                 save_checkpoint(out, model, scaler_stats, split=split, epoch=epoch, best_val_loss=best_val_loss, checkpoint_val_loss=val_loss,
                     pos_weight=pos_weight, seed=seed, event_config=event_config, op_threshold=op_threshold, op_metrics=op_metrics,
                     event_feasible=event_feasible, validation_auprc=rk["auprc"], selection_metric=best_selection_metric, training_config=training_config,
-                    loss=loss, focal_gamma=focal_gamma, focal_alpha=focal_alpha)
+                    loss=loss, focal_gamma=focal_gamma, focal_alpha=focal_alpha, arch=arch)
                 print(
                     f"    -> mejor checkpoint clínico: época={epoch}, "
                     f"threshold={op_threshold if op_threshold is not None else 'N/A'}, "
@@ -668,12 +697,27 @@ def train_model(*, data_dir: Path | str, split: dict, scaler_stats: dict, out: P
             checkpoint_val_loss=None, pos_weight=pos_weight, seed=seed, event_config=event_config,
             op_threshold=fixed_op_threshold, op_metrics=None, event_feasible=False, validation_auprc=None,
             selection_metric=best_selection_metric, training_config=training_config,
-            loss=loss, focal_gamma=focal_gamma, focal_alpha=focal_alpha)
+            loss=loss, focal_gamma=focal_gamma, focal_alpha=focal_alpha, arch=arch)
 
     total_time = elapsed_before_resume + time.time() - start
 
-    # Resumen de cómputo
-    sample_input = torch.randn(1, N_CHANNELS, WIN_SAMPLES)
+    # Mide por separado el modelo y la representación+escalado. La muestra sintética está
+    # en una escala de amplitud EEG plausible; las mediciones excluyen EDF I/O, filtrado y
+    # segmentación, que son etapas comunes y deben informarse aparte.
+    sample_windows = np.random.default_rng(seed).normal(
+        0.0, 1e-5, size=(1, N_CHANNELS, WIN_SAMPLES),
+    ).astype(np.float32)
+    if arch == "2d":
+        #acá armo una transformación sintética para medir cuántos milisegundos me cuesta hacer un stft + escalado en inferencia, o sea uso stft_log
+        #solo para medir latencia!
+        representation_transform = lambda windows: apply_scaler(stft_log_power(windows), scaler_stats,)
+    else:
+        representation_transform = lambda windows: apply_scaler(windows, scaler_stats)
+
+    representation_latency = measure_preprocessing_latency(representation_transform, sample_windows, )
+    pipeline_latency = measure_inference_pipeline_latency(model, representation_transform, sample_windows, device,)
+    model_input = representation_transform(sample_windows)
+    sample_input = torch.from_numpy(np.ascontiguousarray(model_input))
     latency_info = measure_inference_latency(model, sample_input, device)
     peak_vram_mb = torch.cuda.max_memory_allocated() / (1024.0 ** 2) if device == "cuda" else None
 
@@ -692,6 +736,24 @@ def train_model(*, data_dir: Path | str, split: dict, scaler_stats: dict, out: P
             "inference_ms_per_window_mean": latency_info["ms_per_window_mean"],
             "inference_ms_per_window_p95": latency_info["ms_per_window_p95"],
             "seconds_per_hour_of_eeg": latency_info["seconds_per_hour_of_eeg"],
+            "representation_preprocessing_ms_per_window_mean": (
+                representation_latency["ms_per_window_mean"]
+            ),
+            "representation_preprocessing_ms_per_window_p95": (
+                representation_latency["ms_per_window_p95"]
+            ),
+            "model_plus_representation_ms_per_window_mean": (
+                pipeline_latency["ms_per_window_mean"]
+            ),
+            "model_plus_representation_ms_per_window_p95": (
+                pipeline_latency["ms_per_window_p95"]
+            ),
+            "seconds_per_hour_model_plus_representation": (
+                pipeline_latency["seconds_per_hour_of_eeg"]
+            ),
+            "latency_scope": (
+                "representation transform + scaler + model; excludes EDF I/O, filtering and segmentation"
+            ),
             "train": {
                 "batch_size": batch_size,
                 "epochs_run": epoch,
