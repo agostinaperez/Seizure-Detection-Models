@@ -481,6 +481,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--split-file", type=str, default=None,
                         help="split.json (solo para --regenerate-predictions).")
     parser.add_argument("--device", type=str, default=None, help="'cuda' o 'cpu'.")
+    parser.add_argument("--out", type=str, default=None,
+                        help="Ruta del reporte JSON (default: <out-dir>/cv_bias_report.json). "
+                             "Útil para guardar por separado el reporte de época y el de umbral.")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--epoch-bias", action="store_true",
                        help="Medir el sesgo de selección de época (opción 2).")
@@ -512,7 +515,7 @@ def main() -> None:
     except (RuntimeError, ValueError, FileNotFoundError) as exc:
         sys.exit(str(exc))
 
-    out_path = out_dir / "cv_bias_report.json"
+    out_path = Path(args.out) if args.out else out_dir / "cv_bias_report.json"
     out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
     print(f"\nReporte guardado en: {out_path}")
 
