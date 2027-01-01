@@ -3,11 +3,12 @@
 import numpy as np
 import pytest
 
-from src.config import CHANNELS_TUEV
+from src.config import CHANNELS_TUEV, STFT_FMIN, STFT_POWER_REFERENCE_V2
 from src.protocol import (
     preprocessing_config,
     scaler_id,
     split_id,
+    stft_config,
     validate_checkpoint_scaler,
 )
 
@@ -59,3 +60,37 @@ def test_split_id_deterministic_and_distinct():
     s2 = {"train": ["a"], "val": ["b"], "test": ["d"]}
     assert split_id(s1) == split_id(s1)
     assert split_id(s1) != split_id(s2)
+
+
+def test_stft_config_records_transform_options_and_library_version():
+    config = stft_config()
+    assert config["stft_nperseg"] == 256
+    assert config["stft_noverlap"] == 128
+    assert config["stft_nfft"] == 256
+    assert config["stft_hop"] == 128
+    assert config["stft_window"] == "hann"
+    assert config["stft_fmin"] == STFT_FMIN == 0.5
+    assert config["stft_scaling"] == "spectrum"
+    assert config["stft_detrend"] is False
+    assert config["stft_return_onesided"] is True
+    assert config["stft_boundary"] is None
+    assert config["stft_padded"] is False
+    assert config["stft_quantity"] == "power_spectrum"
+    assert config["stft_power_reference_v2"] == STFT_POWER_REFERENCE_V2
+    assert config["stft_power_reference_units"] == "V^2"
+    assert config["stft_transform"] == "log1p(power / reference)"
+    assert config["scipy_version"]
+
+
+def test_validate_checkpoint_scaler_accepts_2d_and_rejects_1d_contract():
+    stats = _stats()
+    stats["preprocessing_config"] = preprocessing_config("2d")
+    stats["scaler_id"] = scaler_id(stats)
+    checkpoint = {
+        "scaler_id": stats["scaler_id"],
+        "preprocessing_config": preprocessing_config("2d"),
+    }
+
+    validate_checkpoint_scaler(checkpoint, stats, representation="2d")
+    with pytest.raises(RuntimeError, match="otro preprocesamiento"):
+        validate_checkpoint_scaler(checkpoint, stats)

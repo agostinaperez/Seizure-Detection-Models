@@ -203,7 +203,7 @@ def test_compute_stats_for_patients_filters_by_patient(tmp_path, monkeypatch):
 
     captured: dict = {}
 
-    def fake_preprocess_train_data(files, seizures_by_file, verbose=True):
+    def fake_preprocess_train_data(files, seizures_by_file, verbose=True, processor=None):
         captured["files"] = sorted(p.name for p in files)
         captured["seizures"] = {k: list(v) for k, v in sorted(seizures_by_file.items())}
         return {

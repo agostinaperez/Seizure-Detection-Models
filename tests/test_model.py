@@ -33,6 +33,17 @@ def test_predict_proba_matches_sigmoid_and_in_range():
     torch.testing.assert_close(proba, torch.sigmoid(logits))
 
 
+def test_forward_depends_on_input():
+    torch.manual_seed(123)
+    model = SeizureCNN().eval()
+    zeros = torch.zeros(1, N_CHANNELS, WIN_SAMPLES)
+    signal = torch.randn(1, N_CHANNELS, WIN_SAMPLES)
+    with torch.no_grad():
+        zero_logits = model(zeros)
+        signal_logits = model(signal)
+    assert not torch.allclose(zero_logits, signal_logits)
+
+
 def test_checkpoint_roundtrip(tmp_path):
     model = SeizureCNN()
     model.eval()

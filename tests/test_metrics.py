@@ -67,6 +67,26 @@ def test_detect_alarm_indices_rejects_invalid_config():
         detect_alarm_indices(preds, times, n_within=4, n_window=3)
 
 
+@pytest.mark.parametrize(
+    ("times", "message"),
+    [
+        ([5.12, 4.0], "ordenado"),
+        ([5.12, np.nan], "finitos"),
+        ([5.12, np.inf], "finitos"),
+    ],
+)
+def test_detect_alarm_indices_rejects_invalid_decision_times(times, message):
+    with pytest.raises(ValueError, match=message):
+        detect_alarm_indices([True, True], times, n_within=1, n_window=1)
+
+
+@pytest.mark.parametrize("interval", [np.nan, np.inf, -1.0])
+def test_detect_alarm_indices_rejects_invalid_alarm_interval(interval):
+    with pytest.raises(ValueError, match="finito y no negativo"):
+        detect_alarm_indices([True], [5.12], n_within=1, n_window=1,
+                             min_alarm_interval=interval)
+
+
 def test_event_metrics_uses_configured_two_of_three_and_window_end_latency(tmp_path):
     valid_file = tmp_path / "chb01" / "record.edf"
     local_ids = np.array([0, 1, 2])

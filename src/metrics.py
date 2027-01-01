@@ -149,8 +149,12 @@ def detect_alarm_indices(predictions, decision_times, *, n_within: int = POSITIV
         raise ValueError("predictions y decision_times deben tener igual longitud")
     if n_within <= 0 or n_window <= 0 or n_within > n_window:
         raise ValueError("Configuración de ventanas de evento inválida")
-    if min_alarm_interval < 0:
-        raise ValueError("min_alarm_interval no puede ser negativo")
+    if not np.isfinite(min_alarm_interval) or min_alarm_interval < 0:
+        raise ValueError("min_alarm_interval debe ser finito y no negativo")
+    if not np.isfinite(times).all():
+        raise ValueError("decision_times debe contener solo valores finitos")
+    if np.any(np.diff(times) < 0):
+        raise ValueError("decision_times debe estar ordenado de forma no decreciente")
 
     alarm_indices: list[int] = []
     last_alarm = -np.inf
