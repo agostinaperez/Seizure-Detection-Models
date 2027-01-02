@@ -7,6 +7,9 @@ después evalúa por única vez sobre ``test`` con el umbral fijado en validaci�
 Protocolo de "modelo final": la época y el umbral se eligen sobre val, nunca sobre test, así que las cifras
 de test no arrastran el sesgo de selección de la CV.
 
+El entrenamiento es reanudable: tras cada época se guarda ``<out>.resume.pt``; si la corrida se corta,
+volvé a ejecutar el MISMO comando y continúa desde la última época completada (no arranca de cero).
+
 python -m src.final_model --arch 2d --loss focal --focal-alpha 0.25  --out results/cv_run_2d/cv_final_focal_a025_2d_trainval.pt
 """
 
@@ -91,8 +94,13 @@ def main() -> None:
         noise_std=args.noise_std,
         num_workers=args.num_workers,
         seed=args.seed,
+        resume=True,
         arch=args.arch,
     )
+
+    # Entrenamiento completo: se descarta el estado de reanudación para que una
+    # futura corrida con el mismo --out arranque limpia.
+    out.with_name(out.stem + ".resume.pt").unlink(missing_ok=True)
 
     # Evaluación única sobre test (umbral y época ya fijados en val, guardados en el checkpoint).
     test_res = evaluate_checkpoint_on_split(
